@@ -13,7 +13,8 @@
 #   NEVER make this a required status check: a path-filtered workflow that does not
 #   run leaves the check "Expected" forever (repository baseline, required checks).
 # - schedule (weekly Sunday 06:00 UTC) + workflow_dispatch: full runs that also
-#   publish the score-history chart to gh-pages /dev/stryker and keep the single
+#   publish the score-history chart to gh-pages /dev/stryker (skipped with a
+#   notice when the repo has no gh-pages branch) and keep the single
 #   `kind:mutation-survives` tracking issue current (closed when nothing survives).
 #
 # Jobs and token scopes - the mutation run never holds a write scope:
@@ -387,9 +388,36 @@ jobs:
           name: stryker-publish-inputs-${{ github.run_id }}
           path: .
 
+      - name: Check for a gh-pages branch
+        # The chart action fetches gh-pages and fails the job when the branch does not
+        # exist (`fatal: couldn't find remote ref gh-pages`). A repo without gh-pages
+        # skips only the chart, with a notice; the gate already ran in the stryker job
+        # and survivor tracking below still runs. If the lookup itself fails, assume
+        # the branch exists so the chart step behaves exactly as before.
+        id: ghpages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if count=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/gh-pages" \
+                       --jq '[.[] | select(.ref == "refs/heads/gh-pages")] | length'); then
+            if [ "$count" = "0" ]; then
+              msg="No gh-pages branch in $GITHUB_REPOSITORY - skipping the mutation-score history chart. Create a gh-pages branch to publish it."
+              echo "::notice::$msg"
+              printf '> [!NOTE]\n> %s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+              echo "present=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "::warning::Could not look up the gh-pages branch; trying to publish the chart anyway."
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+
       - name: Publish mutation-score history to gh-pages
         # Trend chart under gh-pages /dev/stryker (same action and pin as the BDN
         # benchmark charts). One data point per scheduled/manual run.
+        if: steps.ghpages.outputs.present == 'true'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1.22.2
         with:
           name: Mutation score
