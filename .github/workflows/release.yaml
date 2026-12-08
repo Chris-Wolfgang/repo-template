@@ -1,7 +1,7 @@
 name: Release on Tag Push
 
 
-# Dual trigger (#340). The tag push is the real entry point for BOTH supported flows:
+# Dual trigger (repo-template#340). The tag push is the real entry point for BOTH supported flows:
 #   CLI-first: `git push origin vX.Y.Z` - the workflow creates the release as a
 #              draft, attaches the assets and publishes it.
 #   UI-first:  save a DRAFT release in the UI (curate the notes), then push the
@@ -65,6 +65,27 @@ jobs:
           echo "::error::  - UI flow:  'Save draft' in the UI (do NOT click 'Publish release'), then push the tag."
           echo "::error::See repo-template issue #340 for the design."
           exit 1
+
+      # Clicking "Publish release" in the UI with a new tag ALSO pushes that tag, so a
+      # tag-push run starts next to the refused `release` run above. Without this check
+      # it would build and push to NuGet, and only fail at the asset upload because the
+      # release is already published. Stop it here instead. With `contents: read` the API
+      # hides draft releases, so a saved UI draft (the supported flow) reads as "no
+      # release" and passes.
+      - name: Refuse a tag whose release is already published
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null) && [ "$is_draft" = "false" ]; then
+            echo "::error::Release '${GITHUB_REF_NAME}' is already published, so this run cannot attach its assets. It was most likely published directly in the UI."
+            echo "::error::Delete the release and the tag, then push the tag again (optionally after saving a DRAFT release in the UI). See repo-template issue #340."
+            exit 1
+          fi
+          echo "No published release for ${GITHUB_REF_NAME}; continuing."
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
