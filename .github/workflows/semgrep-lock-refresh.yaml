@@ -2,12 +2,13 @@ name: Semgrep lock refresh
 # Keeps .github/requirements/semgrep.txt current.
 #
 # WHY THIS EXISTS: semgrep.txt is compiled by uv with the overrides file named in its own header
-# (semgrep-overrides.txt). The overrides force the OpenTelemetry family past GHSA-xcq7-p3pf-p88h
-# (opentelemetry-api <= 1.45.0, fixed in 1.45.1) and keep mcp on the 1.x line semgrep can import,
-# while semgrep's own metadata declares older, exact pins. Dependabot resolves with pip-compile,
-# which has no notion of an override, so every attempt it makes to bump semgrep, mcp or an
-# OpenTelemetry pin ends in dependency_file_not_resolvable; dependabot.yml therefore ignores those
-# names, and without this workflow the semgrep pin would only move when someone re-ran uv by hand.
+# (semgrep-overrides.txt). The overrides lift packages whose exact pins in semgrep's own metadata
+# are affected by an advisory (mcp, wcmatch; earlier also the OpenTelemetry family, dropped once
+# semgrep 1.188.0 declared opentelemetry ~=1.45.2, past GHSA-xcq7-p3pf-p88h) while keeping mcp on
+# the 1.x line semgrep can import. Dependabot resolves with pip-compile, which has no notion of an
+# override, so every attempt it makes to bump semgrep or an overridden pin ends in
+# dependency_file_not_resolvable; dependabot.yml therefore ignores those names, and without this
+# workflow the semgrep pin would only move when someone re-ran uv by hand.
 #
 # WHAT IT DOES: once a week it re-runs the exact command recorded in the header of semgrep.txt,
 # plus --upgrade, and when the file changes it opens (or refreshes) ONE pull request on a fixed
@@ -68,7 +69,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.7'
 
@@ -155,9 +156,9 @@ jobs:
             echo "Compiled without the overrides, semgrep ${semgrep} resolves \`opentelemetry-api==${own_otel:-?}\` and \`mcp==${own_mcp:-?}\`; the lock carries \`opentelemetry-api==${lock_otel:-?}\` and \`mcp==${lock_mcp:-?}\`."
             echo ""
             if [ -n "$own_otel" ] && [ "$(printf '%s\n%s\n' "$OTEL_API_PATCHED" "$own_otel" | sort -V | head -1)" = "$OTEL_API_PATCHED" ]; then
-              echo "**The OpenTelemetry override lines are no longer needed:** semgrep's own resolution is at or above ${OTEL_API_PATCHED}, the fix for GHSA-xcq7-p3pf-p88h. Consider dropping them from the overrides file in this PR."
+              echo "**No OpenTelemetry override is needed:** semgrep's own resolution is at or above ${OTEL_API_PATCHED}, the fix for GHSA-xcq7-p3pf-p88h. If the overrides file still lists OpenTelemetry lines, drop them in this PR."
             else
-              echo "The OpenTelemetry override lines are still required: ${own_otel:-?} is below ${OTEL_API_PATCHED}, the fix for GHSA-xcq7-p3pf-p88h."
+              echo "**An OpenTelemetry override is required:** semgrep's own resolution (${own_otel:-?}) is below ${OTEL_API_PATCHED}, the fix for GHSA-xcq7-p3pf-p88h; the overrides file must force the OpenTelemetry family to ${OTEL_API_PATCHED} or later."
             fi
             if [ -n "$own_mcp" ] && [ -n "$lock_mcp" ] && [ "$own_mcp" != "$lock_mcp" ]; then
               echo ""

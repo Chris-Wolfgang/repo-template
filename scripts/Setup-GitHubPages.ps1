@@ -211,15 +211,24 @@ try {
 }
 
 # Determine repository
-if ($Repository -eq "{{GITHUB_OWNER}}/{{REPO_NAME}}" -or -not $Repository) {
+# The sentinel is assembled from pieces so placeholder replacement by setup.ps1 can never turn
+# the comparison into the real repository name (which would force auto-detection even when
+# that name is passed explicitly).
+$templatePlaceholder = '{{' + 'GITHUB_OWNER}}/{{' + 'REPO_NAME}}'
+if ($Repository -eq $templatePlaceholder -or -not $Repository) {
     # Placeholders not replaced or no repository specified - auto-detect
     Write-Info "Detecting current repository..."
     try {
+        # gh exits non-zero without throwing outside a git repository; treat that, or an empty
+        # answer, as a failure rather than carrying on with a blank name (/repos//... is a 404).
         $repoInfo = gh repo view --json nameWithOwner | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $repoInfo -or -not $repoInfo.nameWithOwner) {
+            throw "gh repo view did not return a repository."
+        }
         $Repository = $repoInfo.nameWithOwner
         Write-Success "Using repository: $Repository"
     } catch {
-        if ($Repository -eq "{{GITHUB_OWNER}}/{{REPO_NAME}}") {
+        if ($Repository -eq $templatePlaceholder) {
             Write-SetupError "Could not detect repository. Please run the setup script (pwsh ./scripts/setup.ps1) first to replace placeholders, or specify -Repository parameter."
         } else {
             Write-SetupError "Could not detect repository. Please run from within a git repository or specify -Repository parameter."
@@ -264,7 +273,7 @@ if ($needsDocFxConfig) {
     
     # Try to get repository description from GitHub
     try {
-        $repoFullInfo = gh repo view --json description,nameWithOwner | ConvertFrom-Json
+        $repoFullInfo = gh repo view $Repository --json description,nameWithOwner | ConvertFrom-Json
         $autoDescription = $repoFullInfo.description
         if ([string]::IsNullOrWhiteSpace($autoDescription)) {
             $autoDescription = "A .NET library/application"
