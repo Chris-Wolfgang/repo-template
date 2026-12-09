@@ -211,15 +211,25 @@ try {
 }
 
 # Determine repository
-if ($Repository -eq "{{GITHUB_OWNER}}/{{REPO_NAME}}" -or -not $Repository) {
+# The sentinel is assembled from pieces so setup.ps1's placeholder replacement, which rewrites
+# the -Repository default in this file, cannot rewrite the comparison too. A rewritten
+# comparison matches the real repository name and forces auto-detection even when that name
+# is passed explicitly.
+$templatePlaceholder = '{{' + 'GITHUB_OWNER}}/{{' + 'REPO_NAME}}'
+if ($Repository -eq $templatePlaceholder -or -not $Repository) {
     # Placeholders not replaced or no repository specified - auto-detect
     Write-Host "🔍 Detecting current repository..." -ForegroundColor Cyan
     try {
+        # gh exits non-zero without throwing outside a git repository; treat that, or an empty
+        # answer, as a failure rather than carrying on with a blank name (/repos//... is a 404).
         $repoInfo = gh repo view --json nameWithOwner | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $repoInfo -or -not $repoInfo.nameWithOwner) {
+            throw "gh repo view did not return a repository."
+        }
         $Repository = $repoInfo.nameWithOwner
         Write-Host "✅ Using repository: $Repository" -ForegroundColor Green
     } catch {
-        if ($Repository -eq "{{GITHUB_OWNER}}/{{REPO_NAME}}") {
+        if ($Repository -eq $templatePlaceholder) {
             Write-Error "❌ Could not detect repository. Please run the setup script (pwsh ./scripts/setup.ps1) first to replace placeholders, or specify -Repository parameter."
         } else {
             Write-Error "❌ Could not detect repository. Please run from within a git repository or specify -Repository parameter."

@@ -129,13 +129,13 @@ Only the repo name is interpolated via `$repoName` / `$title`. No `{{TITLE}}` / 
 ## How it gets to gh-pages
 
 `docfx.yaml` is **not** triggered directly by `push` or by pushing a
-tag — it has only `workflow_call` (invoked by `release.yaml` after a
-GitHub Release is published) and `workflow_dispatch` (manual). Two
+tag — it has only `workflow_call` (invoked by `release.yaml` when a
+`v*` tag is pushed) and `workflow_dispatch` (manual). Two
 paths reach it:
 
 ```
-Path 1 — normal: a GitHub Release is published
-  └─ release.yaml fires (on `release: types: [published]`)
+Path 1 — normal: a `v*` tag is pushed
+  └─ release.yaml fires (on `push: tags: ['v*']`)
        └─ release.yaml → calls docfx.yaml as a reusable workflow
             └─ docfx.yaml runs the deploy steps below
 

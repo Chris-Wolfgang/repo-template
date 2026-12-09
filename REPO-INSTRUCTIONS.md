@@ -191,7 +191,7 @@ The workflow publishes with a short-lived key issued through GitHub's OIDC token
 
 Full walkthrough and troubleshooting: [docs/RELEASE-WORKFLOW-SETUP.md](docs/RELEASE-WORKFLOW-SETUP.md).
 
-**Note:** The release workflow automatically publishes packages to NuGet.org when you **publish a GitHub Release** (the workflow triggers on `release: types: [published]`, not on a tag push). Create a tag like `v1.0.0`, then publish a GitHub Release from that tag to trigger the workflow.
+**Note:** The release workflow runs when you **push a `v*` tag** (`push: tags: ['v*']`): it builds, publishes the packages to NuGet.org, attaches the assets to a draft GitHub Release and then publishes it. Push a tag like `v1.0.0` (`git tag v1.0.0 origin/main`, `git push origin v1.0.0`), optionally after saving a draft release in the UI for your notes. Do not click **Publish release** in the UI; that run is refused. Turn on **Settings → General → Releases → Enable release immutability** so published releases cannot be changed.
 
 
 ## Update Template Files
