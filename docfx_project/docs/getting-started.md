@@ -5,7 +5,7 @@ This guide will help you quickly get up and running with {{PROJECT_NAME}}.
 ## Prerequisites
 
 <!-- List any prerequisites needed. For example:
-- .NET 11.0 SDK or later (see Supported Frameworks in the README for the runtimes the package targets)
+- A runtime for one of the frameworks the package targets (see Supported Frameworks in the README). A .NET SDK is only needed to build from source; it is a build-tool requirement, not a limit on the framework your own project can target.
 - Visual Studio 2022 or Visual Studio Code
 -->
 
