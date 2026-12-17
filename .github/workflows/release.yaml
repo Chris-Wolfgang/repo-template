@@ -971,6 +971,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # Required to create, upload assets to and publish the GitHub Release
+      pull-requests: read  # Required to look up the release PR's title
     steps:
       - name: Download NuGet packages artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -1035,8 +1036,25 @@ jobs:
               gh api "repos/$GH_REPO/releases/$(jq -r '.databaseId' release.json)" -X PATCH -F body=@body.md > /dev/null
             fi
           else
-            echo "No release for $TAG_NAME yet; creating a draft with ${#files[@]} asset(s)"
-            gh release create "$TAG_NAME" "${files[@]}" --draft --title "$TAG_NAME" --generate-notes "${prerelease_flag[@]}"
+            # Title the release after its release PR: the most recently updated merged PR whose
+            # title, without a leading "Release ", starts with this tag ("Release v1.2.0 - Foo"
+            # -> "v1.2.0 - Foo"). Matching by title, not by the tagged commit, still finds it when
+            # other PRs merged between the release PR and the tag. No match, or the lookup failed:
+            # the title is just the tag. A draft saved in the UI keeps the title it was given.
+            title="$TAG_NAME"
+            if merged_titles=$(gh api "repos/$GH_REPO/pulls?state=closed&sort=updated&direction=desc&per_page=100" --jq '.[] | select(.merged_at != null) | .title' 2>/dev/null); then
+              while IFS= read -r pr_title; do
+                candidate=$(printf '%s' "$pr_title" | sed -E 's/^[Rr]elease[[:space:]]+//')
+                case "$candidate" in
+                  "$TAG_NAME" | "$TAG_NAME "*) title="$candidate"; break ;;
+                esac
+              done <<< "$merged_titles"
+            fi
+            if [ "$title" = "$TAG_NAME" ]; then
+              echo "::notice::No merged release PR titled '$TAG_NAME ...' found; titling the release '$TAG_NAME'."
+            fi
+            echo "No release for $TAG_NAME yet; creating draft '$title' with ${#files[@]} asset(s)"
+            gh release create "$TAG_NAME" "${files[@]}" --draft --title "$title" --generate-notes "${prerelease_flag[@]}"
           fi
 
           gh release view "$TAG_NAME" --json databaseId,isPrerelease > release.json
