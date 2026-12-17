@@ -31,7 +31,9 @@
     read + Dependabot alerts read + Metadata read). GITHUB_TOKEN cannot read secret-scanning alerts even with
     security-events: read; Dependabot readability varies by account, so both are routed through the PAT.
     Issue writes (create, close, reopen, comment) that fail with a 5xx or a dropped connection are retried
-    twice before they count as failed; any other failure counts at once.
+    twice before they count as failed; any other failure counts at once. The alert listings are retried
+    the same way, and also on a rate limit (429, or a 403 that says rate limit) and on a failure with no
+    HTTP status; a 401, any other 403, a 404 or another 4xx is not retried.
     Exit code is 1 if any alert listing failed unexpectedly or any issue create/close/comment failed,
     so a broken run is visible.
 .PARAMETER Repository
@@ -68,23 +70,59 @@ $summaryMarker = '<!-- security-alert-summary -->'
 
 
 
+function Test-TransientGhFailure
+{
+    # True when gh's output looks like a transient failure: a 5xx from GitHub or a dropped connection.
+    # Shared by Invoke-GhWrite and the retrying Invoke-Api so both judge "transient" the same way.
+    param([string]$Text)
+
+    return $Text -match 'HTTP 5\d\d|status code: 5\d\d|Gateway Timeout|Bad Gateway|Service Unavailable|error connecting|connection reset|unexpected EOF|timed out'
+}
+
+
+
+function Get-RetryDelay
+{
+    # Backoff before retry number $Attempt (1-based). A rate limit waits longer; every wait is capped at
+    # 60 s so a run cannot hang. gh api does not print Retry-After / x-ratelimit-reset on a failure, so
+    # the wait is a fixed schedule rather than the header value.
+    param([int]$Attempt, [switch]$RateLimited)
+
+    $delay = if ($RateLimited) { 30 * $Attempt } else { 5 * $Attempt }
+    return [Math]::Min($delay, 60)
+}
+
+
+
 function Invoke-Api
 {
     # Returns @{ ok; data; status; err } — never throws on HTTP errors so callers can degrade per alert kind.
-    param([string]$Path, [string]$Method = 'GET', [switch]$Paginate, [string]$Token)
+    # -Attempts > 1 retries a transient failure (5xx, rate limit, no HTTP status / dropped connection);
+    # a 401, any other 403, a 404 or another 4xx is returned at once.
+    param([string]$Path, [string]$Method = 'GET', [switch]$Paginate, [string]$Token, [int]$Attempts = 1)
 
     $ghArgs = @('api', '-X', $Method, '-H', 'Accept: application/vnd.github+json', '-H', 'X-GitHub-Api-Version: 2022-11-28')
     if ($Paginate) { $ghArgs += @('--paginate', '--slurp') }
     $ghArgs += $Path
-    # Keep stdout (JSON) and stderr (gh diagnostics) apart: merging them can poison ConvertFrom-Json
-    # even on a successful call. With 2>&1, stderr lines arrive as ErrorRecord objects.
-    $saved = $env:GH_TOKEN
-    if ($Token) { $env:GH_TOKEN = $Token }
-    try { $raw = & gh @ghArgs 2>&1 } finally { if ($Token) { $env:GH_TOKEN = $saved } }
-    $ok = $LASTEXITCODE -eq 0
-    $stdout = ($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String)
-    $stderr = ($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() } | Out-String)
-    $status = if ($stderr -match '\(HTTP (\d{3})\)') { [int]$Matches[1] } elseif ($ok) { 200 } else { 0 }
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++)
+    {
+        # Keep stdout (JSON) and stderr (gh diagnostics) apart: merging them can poison ConvertFrom-Json
+        # even on a successful call. With 2>&1, stderr lines arrive as ErrorRecord objects.
+        $saved = $env:GH_TOKEN
+        if ($Token) { $env:GH_TOKEN = $Token }
+        try { $raw = & gh @ghArgs 2>&1 } finally { if ($Token) { $env:GH_TOKEN = $saved } }
+        $ok = $LASTEXITCODE -eq 0
+        $stdout = ($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String)
+        $stderr = ($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() } | Out-String)
+        $status = if ($stderr -match '\(HTTP (\d{3})\)') { [int]$Matches[1] } elseif ($ok) { 200 } else { 0 }
+        if ($ok -or $attempt -eq $Attempts) { break }
+        $rateLimited = $status -eq 429 -or ($status -eq 403 -and $stderr -match 'rate limit')
+        $transient = $rateLimited -or $status -ge 500 -or $status -eq 0 -or (Test-TransientGhFailure $stderr)
+        if (-not $transient) { break }
+        $delay = Get-RetryDelay $attempt -RateLimited:$rateLimited
+        Write-Host "transient gh api failure on $Path (HTTP $status, attempt $attempt of $Attempts), retrying in ${delay}s"
+        Start-Sleep -Seconds $delay
+    }
     $data = $null
     if ($ok -and $stdout.Trim())
     {
@@ -108,9 +146,9 @@ function Invoke-GhWrite
     {
         $out = (& gh @GhArgs 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -eq 0) { return @{ ok = $true; out = $out } }
-        $transient = $out -match 'HTTP 5\d\d|status code: 5\d\d|Gateway Timeout|Bad Gateway|Service Unavailable|error connecting|connection reset|unexpected EOF|timed out'
+        $transient = Test-TransientGhFailure $out
         if (-not $transient -or $attempt -eq $Attempts) { return @{ ok = $false; out = $out } }
-        $delay = 5 * $attempt
+        $delay = Get-RetryDelay $attempt
         Write-Host "transient gh failure (attempt $attempt of $Attempts), retrying in ${delay}s: $(($out -split "`n")[0])"
         Start-Sleep -Seconds $delay
     }
@@ -145,9 +183,10 @@ function Get-Alerts
     # Secret-scanning (and, on some accounts, Dependabot) alerts are not readable with GITHUB_TOKEN;
     # every read of those kinds (listing, locations, detail) uses the same token. Writes stay on GH_TOKEN.
     $token = Get-AlertReadToken $Kind
-    $r = Invoke-Api $path -Paginate -Token $token
+    $r = Invoke-Api $path -Paginate -Token $token -Attempts 3
     if (-not $r.ok)
     {
+        # Transient failures were already retried (Invoke-Api -Attempts 3); this is the final result.
         # Fail closed: only a 404 (feature off / no analyses) and a 403 with no PAT configured are expected
         # states and stay a notice. Anything else — an expired or revoked PAT (401), a PAT that is set but
         # denied (403), a rate limit, a 5xx, a network error — is an error that fails the run, after the
