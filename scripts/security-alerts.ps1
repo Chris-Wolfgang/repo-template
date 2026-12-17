@@ -19,9 +19,12 @@
     -RequestAutofix asks GitHub for a Copilot Autofix on the listed code-scanning alerts (needs
     security-events: write) and records the outcome on the alert's issue.
 
-    A 403 on any alert listing is reported as a notice and that alert kind is skipped for the run —
-    nothing is closed on the strength of a listing that failed, and the weekly summary is never closed
-    (and is marked incomplete) while a kind is unavailable.
+    An alert listing that fails skips that alert kind for the run: nothing is closed on the strength of
+    a listing that failed, and the weekly summary is never closed (and is marked incomplete) while a
+    kind is unavailable. Only the two expected states are reported as a notice: a 404 (the feature is
+    not enabled or has no analyses yet) and a 403 when no SECURITY_ALERTS_TOKEN is configured for that
+    kind. Every other listing failure (401, a 403 while SECURITY_ALERTS_TOKEN is set, a rate limit, a
+    5xx, a network error) is reported as an error and fails the run once the other kinds are processed.
 
     Tokens: GH_TOKEN (GITHUB_TOKEN in Actions) is used for everything except the secret-scanning and
     Dependabot listings, which use SECURITY_ALERTS_TOKEN when set (fine-grained PAT: Secret scanning alerts
@@ -29,7 +32,8 @@
     security-events: read; Dependabot readability varies by account, so both are routed through the PAT.
     Issue writes (create, close, reopen, comment) that fail with a 5xx or a dropped connection are retried
     twice before they count as failed; any other failure counts at once.
-    Exit code is 1 if any issue create/close/comment failed, so a broken run is visible.
+    Exit code is 1 if any alert listing failed unexpectedly or any issue create/close/comment failed,
+    so a broken run is visible.
 .PARAMETER Repository
     owner/name. Defaults to GITHUB_REPOSITORY.
 .PARAMETER WeeklySummary
@@ -66,7 +70,7 @@ $summaryMarker = '<!-- security-alert-summary -->'
 
 function Invoke-Api
 {
-    # Returns @{ ok; data; status } — never throws on HTTP errors so callers can degrade per alert kind.
+    # Returns @{ ok; data; status; err } — never throws on HTTP errors so callers can degrade per alert kind.
     param([string]$Path, [string]$Method = 'GET', [switch]$Paginate, [string]$Token)
 
     $ghArgs = @('api', '-X', $Method, '-H', 'Accept: application/vnd.github+json', '-H', 'X-GitHub-Api-Version: 2022-11-28')
@@ -87,7 +91,7 @@ function Invoke-Api
         $data = $stdout | ConvertFrom-Json -Depth 20
         if ($Paginate) { $data = @($data | ForEach-Object { @($_) }) }   # --slurp gives one array per page; flatten
     }
-    return @{ ok = $ok; status = $status; data = $data }
+    return @{ ok = $ok; status = $status; data = $data; err = $stderr.Trim() }
 }
 
 
@@ -144,18 +148,46 @@ function Get-Alerts
     $r = Invoke-Api $path -Paginate -Token $token
     if (-not $r.ok)
     {
-        $hint = switch ($r.status)
+        # Fail closed: only a 404 (feature off / no analyses) and a 403 with no PAT configured are expected
+        # states and stay a notice. Anything else — an expired or revoked PAT (401), a PAT that is set but
+        # denied (403), a rate limit, a 5xx, a network error — is an error that fails the run, after the
+        # remaining kinds have still been processed.
+        $perm = switch ($Kind)
         {
-            403
-            {
-                $perm = if ($Kind -eq 'secret-scanning') { 'Secret scanning alerts' } else { 'Dependabot alerts' }
-                if ($token) { "SECURITY_ALERTS_TOKEN is set but was denied — edit that PAT (Settings → Developer settings → Personal access tokens) and add '${perm}: Read-only', then re-run" }
-                else { "token lacks permission — set a SECURITY_ALERTS_TOKEN repository secret (fine-grained PAT with '${perm}: Read-only')" }
-            }
-            404 { 'feature not enabled or no analyses yet' }
-            default { "HTTP $($r.status)" }
+            'code-scanning'   { 'Code scanning alerts' }
+            'secret-scanning' { 'Secret scanning alerts' }
+            'dependabot'      { 'Dependabot alerts' }
         }
-        Write-Host "::notice::$Kind alerts skipped: $hint"
+        $rateLimited = $r.status -eq 429 -or ($r.status -eq 403 -and $r.err -match 'rate limit')
+        $detail = ($r.err -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        $expected = $false
+        $hint = if ($rateLimited) { "rate limited (HTTP $($r.status)) — re-run once the limit resets" }
+        else
+        {
+            switch ($r.status)
+            {
+                401
+                {
+                    if ($token) { 'SECURITY_ALERTS_TOKEN was rejected (HTTP 401) — the PAT has expired or been revoked; create a new one and update the repository secret' }
+                    else { 'GH_TOKEN was rejected (HTTP 401)' }
+                }
+                403
+                {
+                    if ($token) { "SECURITY_ALERTS_TOKEN is set but was denied — edit that PAT (Settings → Developer settings → Personal access tokens) and add '${perm}: Read-only', then re-run" }
+                    elseif ($Kind -eq 'code-scanning') { $expected = $true; "token lacks permission — the workflow token needs '${perm}: Read-only' (security-events: read)" }
+                    else { $expected = $true; "token lacks permission — set a SECURITY_ALERTS_TOKEN repository secret (fine-grained PAT with '${perm}: Read-only')" }
+                }
+                404 { $expected = $true; 'feature not enabled or no analyses yet' }
+                0 { "request failed without an HTTP status (network or gh error)$(if ($detail) { ": $detail" })" }
+                default { "HTTP $($r.status)$(if ($detail) { ": $detail" })" }
+            }
+        }
+        if ($expected) { Write-Host "::notice::$Kind alerts skipped: $hint" }
+        else
+        {
+            Write-Host "::error::$Kind alert listing failed, kind skipped for this run: $hint"
+            $script:failures++
+        }
         return $null
     }
     $list = @($r.data)
@@ -177,7 +209,11 @@ function Get-Alerts
             {
                 $loc = Invoke-Api "repos/$Repository/secret-scanning/alerts/$($a.number)/locations" -Paginate -Token $token
                 $p = 'unknown location'
-                if ($loc.ok -and @($loc.data).Count -gt 0)
+                if (-not $loc.ok)
+                {
+                    Write-Host "::warning::secret-scanning alert #$($a.number): locations lookup failed (HTTP $($loc.status)); its issue uses '$p' as the path"
+                }
+                elseif (@($loc.data).Count -gt 0)
                 {
                     $d = @($loc.data)[0].details
                     $p = if ($d.PSObject.Properties['path']) { $d.path } else { @($loc.data)[0].type }
@@ -367,7 +403,7 @@ $unavailable = @()
 foreach ($kind in @('code-scanning', 'secret-scanning', 'dependabot'))
 {
     $alerts = Get-Alerts $kind
-    if ($null -eq $alerts) { $unavailable += $kind; continue }          # listing failed → do not touch this kind
+    if ($null -eq $alerts) { $unavailable += $kind; continue }          # listing failed → do not touch this kind (unexpected failures already counted)
     $openByKind[$kind] = @($alerts)
     $allOpen += @($alerts)
     Write-Host "${kind}: $(@($alerts).Count) open alert(s)"
