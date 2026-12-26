@@ -530,7 +530,7 @@ jobs:
         if: steps.check-packages.outputs.has-packages == 'true'
         shell: bash
         env:
-          TAG_NAME: ${{ github.event.release.tag_name }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           sums="nuget-packages/SHA256SUMS.txt"
