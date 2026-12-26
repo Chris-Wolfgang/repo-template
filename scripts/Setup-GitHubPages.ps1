@@ -670,7 +670,7 @@ if (Test-Path $workflowPath) {
           contents: write
         uses: ./.github/workflows/docfx.yaml
         with:
-          version: `${{ github.event.release.tag_name }}
+          version: `${{ github.ref_name }}
 "@ -ForegroundColor DarkGray
         Write-Info ""
     }
