@@ -68,6 +68,8 @@ jobs:
     permissions:
       security-events: write   # upload the SARIF results
       contents: read
+      checks: read             # recount the SAST checks (see "Recount" below)
+      pull-requests: read      # same
     steps:
       # Checked out so upload-sarif can compute the same source fingerprints
       # it did when this ran in the analysis job; without the files, alert
@@ -81,6 +83,59 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: scorecard-sarif
+
+      # Scorecard reads only the first 30 check suites of each pull request
+      # (ossf/scorecard#5149 is the same limit in its CI-Tests check). A PR added to a
+      # stack starts its CI twice and can have 31 suites, which pushes the code-scanning
+      # suite out of view: Scorecard then says "not run on all commits" although every
+      # commit was scanned. This asks the same question about the same 30 commits with
+      # 100 suites per PR. Only when every one was scanned is the finding dropped; a real
+      # gap, an API error or a PR with more than 100 suites keeps it.
+      - name: Recount the commits checked by a SAST tool
+        id: sast
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "miscounted=" >> "$GITHUB_OUTPUT"
+          if ! jq -e '[.runs[].results[] | select(.ruleId == "SASTID")
+                | select(.message.text | contains("SAST tool detected but not run on all commits"))]
+                | length > 0' results.sarif > /dev/null; then
+            echo "Scorecard reported no partially checked commits."
+            exit 0
+          fi
+          # shellcheck disable=SC2016
+          query='query($owner: String!, $name: String!, $sha: String!) {
+            repository(owner: $owner, name: $name) { object(expression: $sha) { ... on Commit {
+              history(first: 30) { nodes { associatedPullRequests(first: 1) { nodes {
+                number mergedAt
+                commits(last: 1) { nodes { commit { checkSuites(first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { app { slug } conclusion }
+                } } } }
+              } } } }
+            } } }
+          }'
+          if ! gh api graphql -f query="$query" -f owner="${GITHUB_REPOSITORY%/*}" \
+              -f name="${GITHUB_REPOSITORY#*/}" -f sha="$GITHUB_SHA" > sast.json; then
+            echo "::warning::Could not recount the SAST checks; keeping Scorecard's finding."
+            exit 0
+          fi
+          counts=$(jq -r '
+            [.data.repository.object.history.nodes[].associatedPullRequests.nodes[]
+              | select(.mergedAt != null)
+              | {number, suites: .commits.nodes[0].commit.checkSuites}
+              | {number, checked: ((.suites.pageInfo.hasNextPage | not) and any(.suites.nodes[];
+                  (.app.slug == "github-advanced-security" or .app.slug == "github-code-scanning")
+                  and (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL")))}]
+            | "\(length) \(map(select(.checked)) | length) \(map(select(.checked | not) | .number) | join(","))"
+          ' sast.json) || { echo "::warning::Unexpected API answer; keeping Scorecard's finding."; exit 0; }
+          read -r total checked missing <<< "$counts"
+          echo "Merged PRs in the last 30 commits: $total, checked by a SAST tool: $checked${missing:+, not checked: $missing}"
+          if [ "$total" -gt 0 ] && [ "$checked" -eq "$total" ]; then
+            echo "miscounted=SASTID" >> "$GITHUB_OUTPUT"
+          fi
 
       # Drop Scorecard findings that are known won't-fix for this repository
       # BEFORE the SARIF reaches Code Scanning. Filtering here (rather than
@@ -153,6 +208,8 @@ jobs:
           # except in repo-template itself, so downstream repositories never
           # inherit them.
           TEMPLATE_ONLY_RULES: ${{ github.repository == 'Chris-Wolfgang/repo-template' && 'FuzzingID SASTID' || '' }}
+          # "SASTID" when the recount above proved Scorecard's count wrong, else empty.
+          MISCOUNTED_RULES: ${{ steps.sast.outputs.miscounted }}
         run: |
           set -euo pipefail
           if ! command -v jq >/dev/null 2>&1; then
@@ -162,8 +219,8 @@ jobs:
           # Word-split the rule lists intentionally — one rule per line for
           # the jq -R/-s pipeline.
           # shellcheck disable=SC2086
-          rules_json=$(printf '%s\n' $SUPPRESSED_RULES $TEMPLATE_ONLY_RULES | jq -R . | jq -s .)
-          echo "Suppressed rules: $SUPPRESSED_RULES $TEMPLATE_ONLY_RULES"
+          rules_json=$(printf '%s\n' $SUPPRESSED_RULES $TEMPLATE_ONLY_RULES $MISCOUNTED_RULES | jq -R . | jq -s .)
+          echo "Suppressed rules: $SUPPRESSED_RULES $TEMPLATE_ONLY_RULES $MISCOUNTED_RULES"
           echo "Suppressed PinnedDependenciesID kinds: '${SUPPRESSED_PIN_KINDS}' when the snippet matches '${SUPPRESSED_PIN_SNIPPET}'"
           # Bind ruleId/message to variables before the boolean expression:
           # inside `$suppressed | index(.ruleId)` the `.ruleId` would be applied
