@@ -15,7 +15,8 @@
 # - schedule (weekly Sunday 06:00 UTC) + workflow_dispatch: full runs that also
 #   publish the score-history chart to gh-pages /dev/stryker (skipped with a
 #   notice when the repo has no gh-pages branch) and keep the single
-#   `kind:mutation-survives` tracking issue current (closed when nothing survives).
+#   `kind:mutation-survives` tracking issue current (closed when a complete, passing run of
+#   the default branch has no survivor).
 #
 # Jobs and token scopes - the mutation run never holds a write scope:
 # - detect: picks the configs and the runner (read-only).
@@ -168,6 +169,7 @@ jobs:
       contents: read
     outputs:
       runs: ${{ steps.run.outputs.runs }}
+      outcome: ${{ steps.run.outcome }}
       score: ${{ steps.score.outputs.score }}
     steps:
       - name: Check out repo
@@ -435,10 +437,15 @@ jobs:
       - name: Track surviving mutants
         # Writes the survivor worklist to the run summary and keeps ONE rolling
         # `kind:mutation-survives` issue up to date (deliberately not one issue per
-        # survivor - there are dozens). Best-effort: never fails the run.
+        # survivor - there are dozens). No survivors: closes the issue, but only when the
+        # run proves it. Best-effort: never fails the run.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STRYKER_SCORE: ${{ needs.stryker.outputs.score }}
+          STRYKER_OUTCOME: ${{ needs.stryker.outputs.outcome }}
+          STRYKER_RUNS: ${{ needs.stryker.outputs.runs }}
+          # A schedule only runs on the default branch, and its event may not name it.
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
         shell: bash
         run: |
           set -uo pipefail
@@ -449,12 +456,16 @@ jobs:
             exit 0
           fi
           # Every report of this run; a repo with several configs produces one
-          # report per config.
-          survivors=$(for report in "${reports[@]}"; do
-            jq -r '.files | to_entries[] | .key as $f | .value.mutants[]?
+          # report per config. `-n` + `input` makes jq fail on an empty file too, which it
+          # would otherwise read as a report without survivors.
+          if ! survivors=$(for report in "${reports[@]}"; do
+            jq -nr 'input | .files | to_entries[] | .key as $f | .value.mutants[]?
                    | select(.status=="Survived")
-                   | "- `\($f):\(.location.start.line)` - \(.mutatorName)"' "$report"
-          done | sort -u)
+                   | "- `\($f):\(.location.start.line)` - \(.mutatorName)"' "$report" || exit 1
+          done | sort -u); then
+            echo "::warning::Could not read a mutation report; leaving the survivor issue as it is."
+            exit 0
+          fi
           count=$(printf '%s\n' "$survivors" | grep -c '^- ' || true)
           floors=$(for cfg in stryker-config.json tests/**/stryker-config.json; do
             [ -f "$cfg" ] && jq -r --arg c "$cfg" '"\($c): \(.["stryker-config"].thresholds.break // "none")"' "$cfg"
@@ -479,7 +490,12 @@ jobs:
           if [ "$count" -eq 0 ]; then
             # Nothing survived: close the tracking issue instead of keeping a
             # "Mutation survivors (0)" issue open. The next run with survivors opens a new one.
-            if [ -n "$existing" ]; then
+            # A failed or partial run also counts zero, so only a complete, passing run of
+            # the default branch proves that nothing survives.
+            if [ "$STRYKER_OUTCOME" != "success" ] || [ "${#reports[@]}" -lt "$STRYKER_RUNS" ] ||
+               [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+              echo "::notice::No survivors, but this was not a complete passing run of $DEFAULT_BRANCH; leaving the survivor issue as it is."
+            elif [ -n "$existing" ]; then
               comment=$(printf 'No surviving mutants in run %s (lowest mutation score **%s %%**, break floor: %s). Closing; the next run with survivors opens a new issue.' \
                           "$GITHUB_RUN_ID" "$score" "${floors:-none}")
               gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "$comment" || true
