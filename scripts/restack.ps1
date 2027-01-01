@@ -257,7 +257,14 @@ try
             Write-Host "PR BEFORE pushing so the push re-triggers its checks under the right base:"
             Write-Host "  gh pr edit <number> --base $prBase"
             Write-Host "  git push --force-with-lease=${b}:$($oldTip[$b]) $Remote $b"
-            Write-Host "then re-run this script with the remaining branches: -Stack $((@($Stack) | Select-Object -Skip ([array]::IndexOf($Stack, $b) + 1)) -join ',') -MergedTip $($oldTip[$b])"
+            # The branches above $b now go on top of $b, not on $Base: without -Base the re-run
+            # would replay them onto $Remote/<default base> and drop $b from their history.
+            $rest = @($Stack | Select-Object -Skip ([array]::IndexOf($Stack, $b) + 1))
+            if ($rest.Count -gt 0)
+            {
+                Write-Host "then re-run this script with the remaining branches, on top of ${b}: -Stack $($rest -join ',') -Base $b -Remote $Remote -MergedTip $($oldTip[$b])"
+            }
+            else { Write-Host "$b is the top of the stack, so there is nothing to re-run." }
             exit 1
         }
         $newTip = Get-Sha $b
@@ -286,5 +293,7 @@ finally
     if ($current) { & git checkout --quiet $current 2>$null }
 }
 Write-Host ''
-Write-Host "restacked $($Stack.Count) branch(es); merge $($Stack[0]) next, then run again with -Stack $((@($Stack) | Select-Object -Skip 1) -join ',')"
+$next = "restacked $($Stack.Count) branch(es); merge $($Stack[0]) next"
+if ($Stack.Count -gt 1) { $next += ", then run again with -Stack $((@($Stack) | Select-Object -Skip 1) -join ',') -Base $Base -Remote $Remote" }
+Write-Host $next
 Show-NextPrs -Base $Base
