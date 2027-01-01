@@ -427,11 +427,13 @@ template moves on (a workflow fix, a new analyzer rule, a bumped tool pin), run:
 
 ```powershell
 pwsh ./scripts/upgrade.ps1          # dry run: safe / review / ahead / in-sync / removed per file
-pwsh ./scripts/upgrade.ps1 -Apply   # take the safe files, sidecar the rest, re-stamp
+pwsh ./scripts/upgrade.ps1 -Apply   # take the safe files, sidecar the rest; re-stamps once nothing is left unmerged
 ```
 
 Files you never touched come across as-is; files you customised get a
-`<file>.template` sidecar to merge by hand. See the script table in
+`<file>.template` sidecar to merge by hand. While any sidecar or merge conflict is
+left, `-Apply` holds `.template-version` back and says so: merge the file, delete the
+sidecar and run `-Apply` again to move the stamp. See the script table in
 [REPO-INSTRUCTIONS.md](REPO-INSTRUCTIONS.md#maintenance--repair-scripts).
 
 ---

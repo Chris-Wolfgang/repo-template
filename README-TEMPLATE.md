@@ -190,10 +190,10 @@ This repository was generated from [{{TEMPLATE_REPO_OWNER}}/{{TEMPLATE_REPO_NAME
 
 ```powershell
 pwsh ./scripts/upgrade.ps1          # dry run: safe / review / in-sync / removed per file
-pwsh ./scripts/upgrade.ps1 -Apply   # take the safe files, sidecar the rest, re-stamp
+pwsh ./scripts/upgrade.ps1 -Apply   # take the safe files, sidecar the rest; re-stamps once nothing is left unmerged
 ```
 
-Files never touched here come across as-is; files customised here get a `<file>.template` sidecar to merge by hand. Workflow and `Directory.Build.props` changes must travel in a configuration-only PR (the guard passes it on review); mixed with code they fail the guard.
+Files never touched here come across as-is; files customised here get a `<file>.template` sidecar to merge by hand. While any sidecar or merge conflict is left, `-Apply` holds `.template-version` back and says so: merge the file, delete the sidecar and run `-Apply` again to move the stamp (or use `-Apply -Merge` to three-way merge them). Workflow and `Directory.Build.props` changes must travel in a configuration-only PR (the guard passes it on review); mixed with code they fail the guard.
 
 ## 🤝 Contributing
 
